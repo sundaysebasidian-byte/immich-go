@@ -2,7 +2,9 @@ package exif
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
+	"math"
 	"time"
 )
 
@@ -29,7 +31,7 @@ Here are some of the main attributes found in the mvhd atom:
 -  Creation and Modification Time: The mvhd atom also stores the creation time and modification time
 	of the movie or presentation.
 
-In total, the minimum size of the mvhd atom is 108 bytes (version 0) or 112 bytes (version 1).
+In total, the minimum size of the mvhd atom is 108 bytes (version 0) or 120 bytes (version 1).
 If any of the optional fields are present, the size of the atom would increase accordingly.
 */
 
@@ -48,69 +50,80 @@ type MvhdAtom struct {
 	// NextTrackID      uint32
 }
 
-func decodeMvhdAtom(rf io.Reader) (*MvhdAtom, error) {
-	r := newSliceReader(rf)
-	a := &MvhdAtom{}
-	var err error
-	// Read the mvhd marker (4 bytes)
-	a.Marker, err = r.ReadSlice(4)
-	if err != nil {
-		return nil, err
-	}
-
-	// Read the mvhd version (1 byte)
-	a.Version, err = r.ReadByte()
-	if err != nil {
-		return nil, err
-	}
-
-	// Read the mvhd flags (3 bytes)
-	a.Flags, err = r.ReadSlice(3)
-	if err != nil {
-		return nil, err
-	}
-
-	if a.Version == 0 {
-		// Read the creation time (4 bytes)
-		b, err := r.ReadSlice(4)
-		if err != nil {
+// findMovieBox walks direct children only. A matching box's payload is
+// bounded by its declared size and by the enclosing reader.
+func findMovieBox(r io.Reader, kind string) (io.Reader, error) {
+	var header [8]byte
+	for {
+		if _, err := io.ReadFull(r, header[:]); err != nil {
+			return nil, fmt.Errorf("finding %s: %w", kind, err)
+		}
+		matches := string(header[4:]) == kind
+		size := uint64(binary.BigEndian.Uint32(header[:4]))
+		headerSize := uint64(len(header))
+		switch size {
+		case 0: // This box occupies the rest of the container.
+			if matches {
+				return r, nil
+			}
+			return nil, fmt.Errorf("%s: %w", kind, io.EOF)
+		case 1:
+			if _, err := io.ReadFull(r, header[:]); err != nil {
+				return nil, err
+			}
+			size = binary.BigEndian.Uint64(header[:])
+			headerSize += 8
+		}
+		if size < headerSize || size > math.MaxInt64 {
+			return nil, fmt.Errorf("invalid movie box size %d", size)
+		}
+		payload := int64(size - headerSize)
+		if parent, ok := r.(*io.LimitedReader); ok && payload > parent.N {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if matches {
+			return io.LimitReader(r, payload), nil
+		}
+		// Skip large mdat payloads without reading them when the source is a file.
+		if seeker, ok := r.(io.Seeker); ok {
+			if _, err := seeker.Seek(payload, io.SeekCurrent); err != nil {
+				return nil, err
+			}
+		} else if _, err := io.CopyN(io.Discard, r, payload); err != nil {
 			return nil, err
 		}
-		a.ModificationTime = convertTime32(binary.BigEndian.Uint32(b))
-		b, err = r.ReadSlice(4)
-		if err != nil {
-			return nil, err
-		}
-		a.CreationTime = convertTime32(binary.BigEndian.Uint32(b))
-	} else {
-		// Read the creation time (4 bytes)
-		b, err := r.ReadSlice(8)
-		if err != nil {
-			return nil, err
-		}
-		a.ModificationTime = convertTime64(binary.BigEndian.Uint64(b))
-
-		b, err = r.ReadSlice(8)
-		if err != nil {
-			return nil, err
-		}
-		a.CreationTime = convertTime64(binary.BigEndian.Uint64(b))
 	}
-
-	return a, nil
 }
 
-func convertTime32(timestamp uint32) time.Time {
-	return time.Unix(int64(timestamp)-int64(2082844800), 0)
-}
-
-func convertTime64(timestamp uint64) time.Time {
-	// Unix epoch starts on January 1, 1970, subtracting the number of seconds from January 1, 1904 to January 1, 1970.
-	epochOffset := int64(2082844800)
-
-	// Convert the creation time to Unix timestamp
-	unixTimestamp := int64(timestamp>>32) - epochOffset
-
-	// Convert the Unix timestamp to time.Time
-	return time.Unix(unixTimestamp, 0)
+func decodeMvhdAtom(r io.Reader) (*MvhdAtom, error) {
+	var fullBox [4]byte
+	if _, err := io.ReadFull(r, fullBox[:]); err != nil {
+		return nil, err
+	}
+	var created, modified uint64
+	switch fullBox[0] {
+	case 0:
+		var fields [8]byte
+		if _, err := io.ReadFull(r, fields[:]); err != nil {
+			return nil, err
+		}
+		created = uint64(binary.BigEndian.Uint32(fields[:4]))
+		modified = uint64(binary.BigEndian.Uint32(fields[4:]))
+	case 1:
+		var fields [16]byte
+		if _, err := io.ReadFull(r, fields[:]); err != nil {
+			return nil, err
+		}
+		created = binary.BigEndian.Uint64(fields[:8])
+		modified = binary.BigEndian.Uint64(fields[8:])
+	default:
+		return nil, fmt.Errorf("unsupported mvhd version %d", fullBox[0])
+	}
+	// QuickTime timestamps count whole seconds starting January 1, 1904.
+	const epochOffset = 2082844800
+	return &MvhdAtom{
+		Marker: []byte("mvhd"), Version: fullBox[0], Flags: fullBox[1:],
+		CreationTime:     time.Unix(int64(created)-epochOffset, 0),
+		ModificationTime: time.Unix(int64(modified)-epochOffset, 0),
+	}, nil
 }
